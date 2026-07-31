@@ -10,6 +10,7 @@ const Docxtemplater = require("docxtemplater");
 const ImageModule = require("docxtemplater-image-module-free");
 require("dotenv").config();
 const pool = require("./db");
+const { ensureDatabase } = require("./db");
 const { runMigrations } = require("./migrate");
 
 const app = express();
@@ -1616,75 +1617,78 @@ app.get("/raport/:siswaId/download", authenticateToken, async (req, res) => {
     const sekolah = sekolahResult.rows[0];
     const nilaiList = nilaiResult.rows;
 
-    // Helper function untuk format satu nilai
+    // Helper function untuk format satu nilai (format baru: sederhana)
     const formatNilai = (n, no) => {
-      const nilaiPengetahuan = n.nilai_pengetahuan != null ? Number(n.nilai_pengetahuan) : (n.nilai_akhir != null ? Number(n.nilai_akhir) : null);
-      const nilaiKeterampilan = n.nilai_keterampilan != null ? Number(n.nilai_keterampilan) : null;
+      // Ambil nilai akhir - prioritaskan nilai_akhir, jika tidak ada gunakan nilai_pengetahuan
+      const nilaiAkhir = n.nilai_akhir != null ? Number(n.nilai_akhir) : 
+                        (n.nilai_pengetahuan != null ? Number(n.nilai_pengetahuan) : null);
       
-      const predikatP = n.predikat_pengetahuan || (nilaiPengetahuan != null ? calculatePredikat(nilaiPengetahuan) : '-');
-      const predikatK = n.predikat_keterampilan || (nilaiKeterampilan != null ? calculatePredikat(nilaiKeterampilan) : '-');
+      // Generate capaian kompetensi berdasarkan nilai
+      let capaianKompetensi = '-';
+      if (nilaiAkhir != null) {
+        if (nilaiAkhir >= 90) capaianKompetensi = 'Sangat Baik';
+        else if (nilaiAkhir >= 80) capaianKompetensi = 'Baik';
+        else if (nilaiAkhir >= 70) capaianKompetensi = 'Cukup';
+        else capaianKompetensi = 'Perlu Bimbingan';
+      }
+      // Gunakan deskripsi jika ada
+      if (n.deskripsi && n.deskripsi !== '-') {
+        capaianKompetensi = n.deskripsi;
+      } else if (n.deskripsi_pengetahuan && n.deskripsi_pengetahuan !== '-') {
+        capaianKompetensi = n.deskripsi_pengetahuan;
+      }
       
       return {
         No: no,
         NamaMapel: n.nama_mapel || '-',
-        NamaGuru: n.guru_nama || '-',
-        KKMPengetahuan: n.kkm || 75,
-        AngkaPengetahuan: nilaiPengetahuan != null ? nilaiPengetahuan.toFixed(0) : '-',
-        PredikatPengetahuan: predikatP,
-        DeskripsiPengetahuan: n.deskripsi_pengetahuan || n.deskripsi || '-',
-        KKMKeterampilan: n.kkm || 75,
-        AngkaKeterampilan: nilaiKeterampilan != null ? nilaiKeterampilan.toFixed(0) : '-',
-        PredikatKeterampilan: predikatK,
-        DeskripsiKeterampilan: n.deskripsi_keterampilan || '-'
+        KKM: n.kkm || 75,
+        NilaiAkhir: nilaiAkhir != null ? nilaiAkhir.toFixed(0) : '-',
+        CapaianKompetensi: capaianKompetensi
       };
     };
 
-    // Group nilai by kelompok (A, B, C1, C2, C3)
-    const nilaiByKelompok = { A: [], B: [], C1: [], C2: [], C3: [] };
+    // Group nilai by kategori: Umum (A, B) dan Jurusan (C1, C2, C3)
+    const nilaiUmum = [];     // Kelompok A dan B
+    const nilaiJurusan = [];  // Kelompok C1, C2, C3
+    
     nilaiList.forEach(n => {
       const kelompok = n.kelompok || 'A';
-      if (nilaiByKelompok[kelompok]) {
-        nilaiByKelompok[kelompok].push(n);
+      if (kelompok === 'A' || kelompok === 'B') {
+        nilaiUmum.push(n);
       } else {
-        nilaiByKelompok['A'].push(n); // Default ke A jika kelompok tidak dikenal
+        // C1, C2, C3 atau lainnya masuk ke Jurusan
+        nilaiJurusan.push(n);
       }
     });
 
-    // Format nilai per kelompok untuk template looping
-    const NilaiKelompokA = nilaiByKelompok.A.map((n, idx) => formatNilai(n, idx + 1));
-    const NilaiKelompokB = nilaiByKelompok.B.map((n, idx) => formatNilai(n, idx + 1));
-    const NilaiKelompokC1 = nilaiByKelompok.C1.map((n, idx) => formatNilai(n, idx + 1));
-    const NilaiKelompokC2 = nilaiByKelompok.C2.map((n, idx) => formatNilai(n, idx + 1));
-    const NilaiKelompokC3 = nilaiByKelompok.C3.map((n, idx) => formatNilai(n, idx + 1));
+    // Format nilai per kategori untuk template looping
+    const NilaiMapelUmum = nilaiUmum.map((n, idx) => formatNilai(n, idx + 1));
+    const NilaiMapelJurusan = nilaiJurusan.map((n, idx) => formatNilai(n, idx + 1));
 
     // Gabungkan semua nilai untuk hitung jumlah dan rata-rata
-    const semuaNilai = [...NilaiKelompokA, ...NilaiKelompokB, ...NilaiKelompokC1, ...NilaiKelompokC2, ...NilaiKelompokC3];
+    const semuaNilai = [...NilaiMapelUmum, ...NilaiMapelJurusan];
     
-    // Hitung jumlah dan rata-rata Pengetahuan
-    const nilaiPengetahuanArr = semuaNilai
-      .map(n => n.AngkaPengetahuan)
+    // Hitung jumlah dan rata-rata Nilai
+    const nilaiArr = semuaNilai
+      .map(n => n.NilaiAkhir)
       .filter(v => v !== '-' && v !== '' && v !== null && v !== undefined)
       .map(v => parseFloat(v));
     
-    const jumlahPengetahuan = nilaiPengetahuanArr.length > 0 
-      ? nilaiPengetahuanArr.reduce((a, b) => a + b, 0) 
+    const jumlahNilai = nilaiArr.length > 0 
+      ? nilaiArr.reduce((a, b) => a + b, 0) 
       : 0;
-    const rataRataPengetahuan = nilaiPengetahuanArr.length > 0 
-      ? (jumlahPengetahuan / nilaiPengetahuanArr.length).toFixed(2) 
+    const rataRataNilai = nilaiArr.length > 0 
+      ? (jumlahNilai / nilaiArr.length).toFixed(2) 
       : '-';
     
-    // Hitung jumlah dan rata-rata Keterampilan
-    const nilaiKeterampilanArr = semuaNilai
-      .map(n => n.AngkaKeterampilan)
-      .filter(v => v !== '-' && v !== '' && v !== null && v !== undefined)
-      .map(v => parseFloat(v));
+    // Placeholder untuk peringkat (bisa diisi manual atau dihitung dari database)
+    const peringkat = '-';  // TODO: Hitung peringkat dari database jika diperlukan
     
-    const jumlahKeterampilan = nilaiKeterampilanArr.length > 0 
-      ? nilaiKeterampilanArr.reduce((a, b) => a + b, 0) 
-      : 0;
-    const rataRataKeterampilan = nilaiKeterampilanArr.length > 0 
-      ? (jumlahKeterampilan / nilaiKeterampilanArr.length).toFixed(2) 
-      : '-';
+    // Data Ekstrakurikuler (placeholder - bisa diambil dari database jika tabel ada)
+    const NilaiEkstrakurikuler = [
+      // Contoh data ekstrakurikuler, bisa dikosongkan atau diambil dari database
+      // { No: 1, NamaEkstrakurikuler: 'Pramuka', PeringkatEkstrakurikuler: 'Baik', Keterangan: '-' }
+    ];
 
     // Load template
     const templatePath = path.join(__dirname, 'raport', 'template_raport.docx');
@@ -1771,21 +1775,19 @@ app.get("/raport/:siswaId/download", authenticateToken, async (req, res) => {
       // Kelas dan Tingkat
       NamaKelas: siswa.nama_kelas || '-',
       TingkatKelas: siswa.tingkat || '-',
-      // Absensi
-      AbsensiSakit: absensi?.sakit || 0,
-      AbsensiIzin: absensi?.izin || 0,
-      AbsensiAlpa: absensi?.alpa || 0,
-      // Nilai per Kelompok untuk looping tabel
-      NilaiKelompokA: NilaiKelompokA,
-      NilaiKelompokB: NilaiKelompokB,
-      NilaiKelompokC1: NilaiKelompokC1,
-      NilaiKelompokC2: NilaiKelompokC2,
-      NilaiKelompokC3: NilaiKelompokC3,
-      // Jumlah dan Rata-rata Nilai
-      JumlahNilaiPengetahuan: jumlahPengetahuan > 0 ? jumlahPengetahuan.toFixed(0) : '-',
-      JumlahNilaiKeterampilan: jumlahKeterampilan > 0 ? jumlahKeterampilan.toFixed(0) : '-',
-      RataRataPengetahuan: rataRataPengetahuan,
-      RataRataKeterampilan: rataRataKeterampilan,
+      // Absensi (format baru sesuai template)
+      JumlahSakit: absensi?.sakit || 0,
+      JumlahIzin: absensi?.izin || 0,
+      JumlahAlfa: absensi?.alpa || 0,
+      // Nilai per Kategori untuk looping tabel (format baru)
+      NilaiMapelUmum: NilaiMapelUmum,
+      NilaiMapelJurusan: NilaiMapelJurusan,
+      // Ekstrakurikuler
+      NilaiEkstrakurikuler: NilaiEkstrakurikuler,
+      // Jumlah, Rata-rata, dan Peringkat
+      JumlahNilai: jumlahNilai > 0 ? jumlahNilai.toFixed(0) : '-',
+      RataRataNilai: rataRataNilai,
+      Peringkat: peringkat,
       // Tanggal Cetak
       TanggalCetak: new Date().toLocaleDateString('id-ID', {
         day: 'numeric',
@@ -1921,12 +1923,12 @@ app.post("/users", authenticateToken, authorizeRole("sekretaris", "kepala_sekola
 ================================= */
 const PORT = process.env.PORT || 5000;
 
-// Jalankan migrasi otomatis lalu start server
-runMigrations()
+// Buat database otomatis (jika belum ada), jalankan migrasi, lalu start server
+ensureDatabase()
+  .then(() => runMigrations())
   .then(() => {
     app.listen(PORT, () => {
       console.log(`🚀 Server SIAKAD berjalan di http://localhost:${PORT}`);
-      console.log(`📚 Database: ${process.env.DB_NAME}`);
     });
   })
   .catch((err) => {
